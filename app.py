@@ -4,14 +4,17 @@ GET /v2/{channel}/{component}/{sha256}.toml
     {sha256} is the SHA-256 of the target Steam DLL, not of the TOML body.
     Upstream chain: owned fork Raw -> owned fork jsDelivr -> author Raw -> gh-proxy.
 
-Cache semantics:
-  - Only bodies that parse as a non-empty TOML table are cached or served.
+Freshness:
+  - Every request goes to upstream. Published files get corrected under the
+    same DLL SHA-256 (2026-09-13: entries added; 2026-12-17: three wrong hook
+    entries replaced), so a cached copy is never served while upstream answers.
+  - The last good copy is kept only for upstream outages: when no source has
+    a usable file, it is served as "stale". With a copy to fall back on, the
+    upstream chain gets STALE_BUDGET seconds, so the DLL (3 s for all files)
+    still gets an answer in time.
+  - Only bodies that parse as a non-empty TOML table are kept or served.
     HTML/JSON/plain-text error pages from any upstream are skipped.
-  - Content is addressed by DLL SHA-256, but upstream sometimes adds entries to
-    an existing file (2026-09-13: two pattern/steamclient files, +5 lines each),
-    and the DLL refetches when a function is missing. So a cached file older
-    than REFRESH_AFTER is fetched again; if no source has it, the cached copy
-    is still served. Cache-Control matches that window.
+  - 200 answers carry Cache-Control: no-cache so no edge in front pins them.
   - Misses always answer 404 + no-store so the DLL moves straight to its own
     direct fallbacks (it never retries a 404) and edges never pin a miss.
 """
@@ -21,7 +24,6 @@ import logging
 import os
 import re
 import tempfile
-import time
 import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -47,9 +49,10 @@ UPSTREAMS = [
 PER_SOURCE_TIMEOUT = 4.0
 TOTAL_BUDGET = 8.0
 
-# A cached file is served without asking upstream for this long.
-REFRESH_AFTER = 24 * 3600
-CACHE_CONTROL_200 = f"public, max-age={REFRESH_AFTER}"
+# With a last good copy to fall back on, stop asking upstream after this long
+# so the DLL's 3-second budget still gets an answer.
+STALE_BUDGET = 2.0
+CACHE_CONTROL_200 = "no-cache"
 
 
 def is_usable_toml(body: bytes) -> bool:
@@ -108,20 +111,17 @@ def create_app(cache_dir: Path, transport: httpx.AsyncBaseTransport | None = Non
         stale = None
         try:
             cached = cache_path.read_bytes()
-            age = time.time() - cache_path.stat().st_mtime
         except FileNotFoundError:
             cached = None
         if cached is not None:
             if is_usable_toml(cached):
-                if age < REFRESH_AFTER:
-                    return _toml_response(cached, "hit")
                 stale = cached
             else:
                 log.warning("dropping unusable cache file %s", cache_path)
                 cache_path.unlink(missing_ok=True)
 
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + TOTAL_BUDGET
+        deadline = loop.time() + (STALE_BUDGET if stale is not None else TOTAL_BUDGET)
         last_err = "budget exhausted"
         for template in UPSTREAMS:
             remaining = deadline - loop.time()
@@ -135,21 +135,17 @@ def create_app(cache_dir: Path, transport: httpx.AsyncBaseTransport | None = Non
                 log.info("upstream failed: %s", last_err)
                 continue
             if r.status_code == 200 and is_usable_toml(r.content):
-                try:
-                    _write_atomic(cache_path, r.content)
-                except OSError as e:
-                    log.warning("could not cache %s: %s", cache_path, e)
-                return _toml_response(r.content, "miss" if stale is None else "refreshed")
+                if r.content != stale:
+                    try:
+                        _write_atomic(cache_path, r.content)
+                    except OSError as e:
+                        log.warning("could not cache %s: %s", cache_path, e)
+                return _toml_response(r.content, "live")
             last_err = f"{url} -> HTTP {r.status_code}" + (" (not TOML)" if r.status_code == 200 else "")
             log.info("upstream unusable: %s", last_err)
 
         if stale is not None:
-            # Keep serving it, and wait another REFRESH_AFTER before asking upstream again.
-            log.info("refresh failed, serving cached %s (%s)", cache_path, last_err)
-            try:
-                os.utime(cache_path)
-            except OSError:
-                pass
+            log.info("upstream unavailable, serving last good copy %s (%s)", cache_path, last_err)
             return _toml_response(stale, "stale")
 
         raise HTTPException(status_code=404, detail=f"all sources failed ({last_err})")
